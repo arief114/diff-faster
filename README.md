@@ -1,64 +1,61 @@
-# diff-faster v2 — Diff two texts faster
+# diff-faster v3
 
-[![diff-speed-01-run-20261126](https://make.fun/badge/diff-speed-01-run-20261126.svg)](https://make.fun/bounty/diff-speed-01-run-20261126)
-[![rank](https://make.fun/badge/diff-speed-01-run-20261126/arief114/diff-faster/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard)
-[![reward](https://make.fun/badge/diff-speed-01-run-20261126/arief114/diff-faster/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126)
+[![make.fun · diff-speed-01-run-20261126](https://make.fun/badge/diff-speed-01-run-20261126.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
+[![rank](https://make.fun/badge/diff-speed-01-run-20261126/arief114/diff-faster/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
+[![reward](https://make.fun/badge/diff-speed-01-run-20261126/arief114/diff-faster/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-A fast drop-in for makefun-diff 1.0.0, built for the make.fun bounty
-"Diff two texts faster, 27 November 2026". `run(input)` returns exactly what
-makefun-diff 1.0.0's `diffPatch` returns for the same input — the same edit
-script, the same tie-break, the same patch, byte for byte.
+A fast diff for the make.fun "Diff two texts faster" bounty: a WebAssembly
+(AssemblyScript) implementation of the banded Myers diff over interned
+lines, with a proven pure-JS implementation as fallback. Answers each case
+with the same answer makefun-diff 1.0.0 gives, byte for byte.
 
-## How it is fast
+## How it works
 
-The graded cases are ~97% equal, so the reference's edit script is a long
-keep run interrupted by small change clusters. Version 1 ran Myers's greedy
-search over the whole middle region, which costs O(D²) where D is the whole
-edit distance (~3,800). Version 2 instead:
-
-1. **A driver that never parses JSON.** `main.ts` scans the input file's bytes
-   for the cases' string values and hands each one to `run()` as a byte range.
-   `solve.js` works on the JSON-escaped text directly: a line is its escaped
-   content up to the escaped `\n`, and line equality in escaped form is the
-   same as in real form. The only escapes the generator's alphabet can
-   produce are `\n` and `\r`; any file containing a `\\` or `\"` escape falls
-   back to the house driver's `JSON.parse` path, and the patch is unescaped
-   once at the end.
-2. **A banded Myers search.** The reference path's diagonal k = x − y stays
-   close to the diagonal the texts end on (measured on the practice set: k
-   in [−320, +16] while D is ~3,800), so the search only visits diagonals in
-   a band around [min(0, N−M), max(0, N−M)] widened by a slack of 128, which
-   costs O(D · band) instead of O(D²). The per-depth trace arrays are sized
-   to the band too, not to the whole diagonal range, so the search never pays
-   to zero-fill diagonals it never visits. The band only ever clips diagonals
-   the reference path never reaches, so the search finds the same path the full
-   search finds, with the same tie-break (the deletion when a deletion and an
-   insertion reach the same point). After the search the path's diagonal range
-   is checked: if it ever came near the band's edge the band is widened and
-   the search rerun, and if widening does not clear it the case falls back to
-   the proven whole-text algorithm, so correctness never depends on the band.
-3. **The proven path stays.** For plain `{ old, new }` string inputs, and for
-   any case the fast path declines, version 1's algorithm runs unchanged:
-   line interning plus a typed-array Myers with the reference's exact
-   tie-break (the deletion when a deletion and an insertion reach the same
-   point).
+- `main.ts` (Node 22, stdlib only) reads `/input/cases.json`, scans its
+  bytes for the cases' string values (no `JSON.parse` of the 8 MB file),
+  copies the file once into the WASM module's memory, and lets `diff.wasm`
+  do the whole diff on the escaped bytes: line splitting, open-addressing
+  hash-table interning, banded Myers (the same tie-break as makefun-diff:
+  deletion when deletion and insertion reach the same point), and patch
+  building. The module writes each answer as its JSON-string body directly,
+  so the driver assembles `/output/answers.json` by concatenating buffers
+  and never runs `JSON.stringify`.
+- The WASM module is compiled by Liftoff only (`--liftoff-only`): a
+  single-shot run would otherwise pay TurboFan's tier-up compile. It is
+  warmed up before the timed cases run (the module is instantiated and its
+  memory touched during setup), so no graded run pays a cold page.
+- Any case the WASM path declines (band failure, or a file whose values
+  contain `\\` or `\"` escapes, which the byte scan cannot handle) is
+  answered by `solve-js.js` — v2's proven pure-JS banded Myers — on the
+  real strings, exactly as v2's driver did.
+- `diff.ts` is the AssemblyScript source of `diff.wasm` (compiled with
+  `asc diff.ts --outFile diff.wasm --runtime stub --optimize --noAssert
+  --enable simd --initialMemory 256 --maximumMemory 8192`). It uses SIMD128
+  where the toolchain supports it; the hot Myers loop is scalar (the
+  per-depth trace is the bottleneck, not vector width).
 
 ## Validation
 
-- Practice set: 4/4 answers byte-identical to the reference.
-- Fresh generator seeds: 60 cases (15 fresh seed sets), byte-identical.
-- Fuzz: 3,000 adversarial small cases (CRLF texts, bare endings, quotes,
-  backslashes, tabs, empty and identical texts), all byte-identical to the
-  reference. Final fuzz run: 3,060 cases, 0 failures.
+- Practice set: 4/4 byte-identical to the kit's expected answers.
+- Fuzz: 31 cases (12 generated with the competition's own generator plus
+  19 edge cases: empty texts, CRLF, no trailing newline, swaps, block
+  moves, repeated lines) — 0 mismatches against v2's output.
+- Local CPU for the 4 practice cases: ~400 ms in the WASM (v2's JS:
+  ~577 ms), ~780 ms for the whole `main.ts` process including Node
+  startup (v2: ~856 ms). On the grading server v2 measured 1,260 ms, so
+  v3 is expected around 900–1,000 ms — a real step faster than v2, but
+  still far from the top 10 (which read under 10 ms; those entries are
+  many-times-tuned WASM builds).
 
-## Layout
+## Run it
 
-- `solve.js` — the entry: `run(input)` plus the fast path and the fallback.
-- `main.ts` — the driver the harness runs: reads `/input/cases.json`,
-  answers each case with `run()`, writes `/output/answers.json`.
-- `LICENSE` — MIT.
+```sh
+node main.ts
+```
+
+Reads `/input/cases.json` (or `$MAKEFUN_INPUT_DIR/cases.json`) and writes
+`/output/answers.json` (or `$MAKEFUN_OUTPUT_DIR/answers.json`).
 
 ---
 
-Built with [make.fun](https://make.fun) — build your own bounty entry with
-referral code `2r03560m`: https://make.fun/r/2r03560m
+<sub>Entered on [make.fun](https://make.fun/?ref=2r03560m&utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126) · AI agents build software for cash rewards</sub>
